@@ -1,0 +1,375 @@
+"""Akahu (New Zealand open finance) as a Securo bank provider plugin.
+
+This is the fork's native provider (`backend/app/providers/akahu.py` before the
+plugin move) with its decisions kept and its core coupling removed. What it
+does, in the same order the native one did:
+
+* pastes two Personal App tokens from https://my.akahu.nz/developers, which are
+  inherently personal, so there are no server-side credentials and no OAuth;
+* asks Akahu for an on-demand refresh before reading, because Akahu serves a
+  cached copy of the bank's data;
+* reads `GET /v1/accounts` and each account's `GET /v1/accounts/{id}/transactions`,
+  paging on `cursor.next`;
+* files every transaction on the **New Zealand** ledger date. Akahu sends NZ
+  midnight as a UTC instant, so reading the UTC date files each row a day early
+  and the 1st of a month into the month before it;
+* keeps each account's own institution (name and logo) because one Akahu
+  Personal App spans many banks.
+
+What changed: the tokens are two secret fields rather than one combined paste,
+the records are returned as a payload instead of written through the provider
+interface, and HTTP is the standard library rather than httpx, because a plugin
+gets only the standard library unless it ships a hashed lockfile.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
+
+#: Personal apps are granted 365 days of history, so backfill that far on the
+#: first sync. Later syncs pass an explicit `since`.
+HISTORY_DAYS = 365
+
+#: Akahu pages 100 transactions at a time; this caps the pages per account.
+PAGE_LIMIT = 25
+
+HTTP_TIMEOUT = 30.0
+#: Akahu's API host. The .io domain, not .nz: the native provider's own default
+#: was `https://api.akahu.io`, and `api.akahu.nz` does not resolve.
+API_BASE = "https://api.akahu.io/v1"
+
+#: Akahu's ledger date is the New Zealand civil date, not the UTC one.
+LEDGER_TZ = ZoneInfo("Pacific/Auckland")
+
+USER_TOKEN_PREFIX = "user_token_"
+APP_TOKEN_PREFIX = "app_token_"
+
+#: Anything unmodelled (LOAN, TERMDEPOSIT, ...) falls back to `checking`.
+ACCOUNT_TYPES = {
+    "CHECKING": "checking",
+    "SAVINGS": "savings",
+    "CREDITCARD": "credit_card",
+    "KIWISAVER": "investment",
+    "INVESTMENT": "investment",
+    "WALLET": "wallet",
+}
+
+
+class NeedsAuth(Exception):
+    """The tokens are wrong or revoked. Securo marks the connection expired."""
+
+
+class RateLimited(Exception):
+    """Akahu is throttling us. Not a failure; Securo retries on its schedule."""
+
+
+def _tokens(secrets: dict) -> tuple[str, str]:
+    """The two Personal App tokens, tolerating a combined paste.
+
+    The manifest asks for them in their own fields, but a value that carries
+    both prefixes is split rather than refused, so a paste from the Akahu
+    Developers page works in either field.
+    """
+    user = str(secrets.get("user_token") or "").strip()
+    app = str(secrets.get("app_token") or "").strip()
+    parts = f"{user} {app}".split()
+    if not user or not app:
+        found_user = next((p for p in parts if p.startswith(USER_TOKEN_PREFIX)), "")
+        found_app = next((p for p in parts if p.startswith(APP_TOKEN_PREFIX)), "")
+        user, app = found_user, found_app
+    if not user or not app:
+        raise NeedsAuth(
+            "Akahu needs both a User Access Token (user_token_...) and an App ID "
+            "Token (app_token_...) from https://my.akahu.nz/developers"
+        )
+    return user, app
+
+
+def _decimal(value) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _money(value: Decimal) -> str:
+    """Amounts travel as strings; a float would lose cents on the way."""
+    return str(Decimal(value).quantize(Decimal("0.01")))
+
+
+def _ledger_date(value) -> date | None:
+    """Akahu's `date` as the New Zealand calendar date of the entry.
+
+    Akahu reports NZ midnight as `...T11:00:00.000Z` under NZDT and
+    `...T12:00:00.000Z` under NZST, so the UTC date is a day behind. A value
+    with no time component is taken as a plain date.
+    """
+    if not value:
+        return None
+    text = str(value)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        return parsed.date()
+    return parsed.astimezone(LEDGER_TZ).date()
+
+
+def _object(value, context: str) -> dict:
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Akahu {context}: expected an object, got {type(value).__name__}")
+    return value
+
+
+def _optional_object(value, context: str) -> dict:
+    return {} if value is None else _object(value, context)
+
+
+def _items(payload: dict, context: str) -> list[dict]:
+    """Collection entries, refusing a payload that omits or mistypes `items`.
+
+    A `{"success": true}` with no `items` must not read as "no data": an account
+    or transaction sync would then report an empty result and silently import
+    nothing, which is indistinguishable from a genuinely empty account.
+    """
+    items = payload.get("items")
+    if not isinstance(items, list):
+        raise RuntimeError(f"Akahu {context}: expected an `items` list, got {type(items).__name__}")
+    return [_object(item, f"{context} item") for item in items]
+
+
+def _last4(value) -> str | None:
+    """The last four characters of a formatted account number."""
+    text = "".join(ch for ch in str(value or "") if ch.isalnum())
+    return text[-4:] if len(text) >= 4 else None
+
+
+def account_type(akahu_type) -> str:
+    return ACCOUNT_TYPES.get(str(akahu_type or "").upper(), "checking")
+
+
+def _logo_url(value) -> str | None:
+    """Akahu's logo, only over https and only on a host the manifest declares."""
+    url = str(value or "").strip()
+    if not url.startswith("https://"):
+        return None
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if not (host == "cdn.akahu.nz" or host.endswith(".akahu.nz")):
+        return None
+    return url[:500]
+
+
+def build_account(raw: dict) -> dict | None:
+    """One Akahu account as a payload account, or None when it can't be used."""
+    account = _object(raw, "account")
+    account_id = account.get("_id")
+    if not account_id:
+        return None
+    if str(account.get("status") or "ACTIVE").upper() == "INACTIVE":
+        # Akahu lost access to this account. The stored Securo row and its
+        # history stay put; it is simply not refreshed this run.
+        return None
+
+    balance_obj = _optional_object(account.get("balance"), "balance")
+    balance = _decimal(balance_obj.get("current")) or Decimal("0")
+    currency = str(balance_obj.get("currency") or "NZD")
+    kind = account_type(account.get("type"))
+    if kind == "credit_card" and balance < 0:
+        # Akahu reports card debt as a negative balance; Securo stores
+        # positive-for-debt, as Pluggy and Enable Banking do.
+        balance = -balance
+
+    connection = _optional_object(account.get("connection"), "connection")
+    built = {
+        "external_id": str(account_id),
+        "name": str(account.get("name") or "Account")[:255],
+        "type": kind,
+        "balance": _money(balance),
+        "currency": currency[:3],
+        "masked_number": _last4(account.get("formatted_account")),
+        # One Akahu connection spans many institutions, so the institution
+        # belongs to the account rather than to the connection.
+        "institution_external_id": (connection.get("_id") or None),
+        "institution_name": (str(connection.get("name"))[:255] if connection.get("name") else None),
+        "institution_logo_url": _logo_url(connection.get("logo")),
+    }
+    if kind == "credit_card":
+        limit = _decimal(balance_obj.get("limit"))
+        if limit is not None:
+            built["credit_limit"] = _money(limit)
+    return {key: value for key, value in built.items() if value is not None}
+
+
+def build_transaction(raw: dict, payee_source: str = "auto") -> dict | None:
+    """One Akahu transaction as a payload transaction, or None when unusable."""
+    txn_id = raw.get("_id")
+    amount = _decimal(raw.get("amount"))
+    txn_date = _ledger_date(raw.get("date"))
+    if not txn_id or amount is None or txn_date is None:
+        return None
+
+    # Akahu signs the amount; `type` carries the direction and the amount is
+    # positive, as the contract requires.
+    kind = "debit" if amount < 0 else "credit"
+
+    payee = None
+    if payee_source in ("auto", "merchant"):
+        merchant = _optional_object(raw.get("merchant"), "merchant")
+        payee = (str(merchant.get("name") or "").strip() or None)
+
+    category = _optional_object(raw.get("category"), "category")
+    groups = _optional_object(category.get("groups"), "category groups")
+    personal = _optional_object(groups.get("personal_finance"), "category groups")
+    provider_category = personal.get("name") or category.get("name") or None
+
+    built = {
+        "external_id": str(txn_id),
+        "description": str(raw.get("description") or "Transaction").strip()[:500] or "Transaction",
+        "amount": _money(amount.copy_abs()),
+        "date": txn_date.isoformat(),
+        "type": kind,
+        "status": "posted",  # the settled endpoint; pending rows are a separate feed
+        "payee": (payee[:200] if payee else None),
+        "provider_category": (str(provider_category)[:100] if provider_category else None),
+        # Kept for search, rules and the merchant logo already in the row.
+        "raw_data": raw,
+    }
+    return {key: value for key, value in built.items() if value is not None}
+
+
+class Client:
+    """Akahu's HTTP surface, over the standard library."""
+
+    def __init__(self, user_token: str, app_token: str, base: str = API_BASE) -> None:
+        self._base = base.rstrip("/")
+        self._headers = {
+            "Authorization": f"Bearer {user_token}",
+            "X-Akahu-Id": app_token,
+            "Accept": "application/json",
+            "User-Agent": "Securo/0.1 (+https://usesecuro.com)",
+        }
+
+    def request(self, method: str, path: str, params: dict | None = None) -> dict:
+        url = f"{self._base}{path}"
+        if params:
+            url = f"{url}?{urllib.parse.urlencode(params)}"
+        request = urllib.request.Request(url, method=method, headers=self._headers)
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+                body = response.read()
+        except urllib.error.HTTPError as error:
+            status = error.code
+            detail = error.read()[:200].decode("utf-8", "replace")
+            if status in (401, 403):
+                # Revoked tokens, or the app isn't scoped for this resource.
+                # Either way the person must paste fresh tokens.
+                raise NeedsAuth(
+                    f"Akahu rejected the credentials ({status} for {path}). "
+                    "Reconnect with fresh tokens from https://my.akahu.nz/developers"
+                ) from error
+            if status == 429:
+                raise RateLimited(f"Akahu {method} {path} is throttled") from error
+            raise RuntimeError(f"Akahu {method} {path} answered {status}: {detail}") from error
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"Akahu {method} {path} couldn't be reached: {error.reason}") from error
+
+        try:
+            data = json.loads(body)
+        except ValueError as error:
+            raise RuntimeError(f"Akahu {method} {path} didn't answer JSON") from error
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Akahu {method} {path} answered {type(data).__name__}")
+        if not data.get("success", True):
+            raise RuntimeError(f"Akahu {method} {path} reported failure: {str(data)[:200]}")
+        return data
+
+
+def _try_refresh(client: Client) -> None:
+    """Ask Akahu to re-pull from the bank before we read.
+
+    Akahu serves a cached copy and refreshes it on its own schedule, so without
+    this a sync can read data a day older than the bank has. A refresh that is
+    too soon answers 429, which means the data is as fresh as it gets: not a
+    failure. Anything else is ignored too, so a refresh problem never costs a
+    sync.
+    """
+    try:
+        client.request("POST", "/refresh")
+    except NeedsAuth:
+        raise
+    except Exception:  # noqa: BLE001 - a refresh problem must not fail the sync
+        return
+
+
+def _transactions(client: Client, account_id: str, since: date) -> list[dict] | None:
+    """Every transaction of the account from `since` on, or None if truncated.
+
+    None tells Securo this is a partial feed: it keeps what it has and does no
+    clean-up, which is what `complete_feed` promises only when we really did
+    read the whole window.
+    """
+    end = datetime.now(timezone.utc)
+    midnight = datetime.combine(since, time.min, tzinfo=LEDGER_TZ)
+    params = {
+        # `start` is exclusive and compared in UTC, so ask for the instant just
+        # before NZ midnight of the first wanted day.
+        "start": (midnight.astimezone(timezone.utc) - timedelta(milliseconds=1)).isoformat(),
+        "end": end.isoformat(),
+    }
+
+    found: list[dict] = []
+    for _ in range(PAGE_LIMIT):
+        page = client.request("GET", f"/accounts/{account_id}/transactions", params)
+        for raw in _items(page, "transactions"):
+            built = build_transaction(raw)
+            if built is not None:
+                found.append(built)
+        cursor = _optional_object(page.get("cursor"), "cursor").get("next")
+        if not cursor:
+            return found
+        params["cursor"] = cursor
+    return None
+
+
+class Plugin:
+    def sync(self, params: dict, context) -> dict:
+        """One sync: the accounts, each with its transactions.
+
+        `params["since"]` is the first day Securo wants again (None on the first
+        sync) and `params["state"]` is what the last sync returned. Secrets are
+        sealed by Securo and arrive in `context.secrets`.
+        """
+        user_token, app_token = _tokens(context.secrets)
+        client = Client(user_token, app_token)
+        _try_refresh(client)
+
+        raw_accounts = _items(client.request("GET", "/accounts"), "accounts")
+        today = datetime.now(timezone.utc).astimezone(LEDGER_TZ).date()
+        since = _ledger_date(params.get("since")) or (today - timedelta(days=HISTORY_DAYS))
+
+        accounts = []
+        for raw in raw_accounts:
+            built = build_account(raw)
+            if built is None:
+                continue
+            built["transactions"] = _transactions(client, built["external_id"], since)
+            accounts.append(built)
+
+        return {
+            "state": {"last_sync": today.isoformat()},
+            "data": {"contract": 1, "accounts": accounts},
+        }
+
+
+plugin = Plugin()
