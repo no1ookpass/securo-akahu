@@ -211,7 +211,7 @@ def build_account(raw: dict) -> dict | None:
     return {key: value for key, value in built.items() if value is not None}
 
 
-def build_transaction(raw: dict, payee_source: str = "auto") -> dict | None:
+def build_transaction(raw: dict, payee_source: str = "auto", *, status: str = "posted") -> dict | None:
     """One Akahu transaction as a payload transaction, or None when unusable."""
     txn_id = raw.get("_id")
     amount = _decimal(raw.get("amount"))
@@ -239,7 +239,7 @@ def build_transaction(raw: dict, payee_source: str = "auto") -> dict | None:
         "amount": _money(amount.copy_abs()),
         "date": txn_date.isoformat(),
         "type": kind,
-        "status": "posted",  # the settled endpoint; pending rows are a separate feed
+        "status": status,
         "payee": (payee[:200] if payee else None),
         "provider_category": (str(provider_category)[:100] if provider_category else None),
         # Kept for search, rules and the merchant logo already in the row.
@@ -342,6 +342,49 @@ def _transactions(client: Client, account_id: str, since: date) -> list[dict] | 
     return None
 
 
+def _pending_transactions(client: Client) -> dict[str, list[dict]] | None:
+    """Pending rows, grouped by account, or None when the feed was truncated.
+
+    Akahu keeps pending rows in a feed of their own, workspace-wide, and they
+    are what a person sees at the bank before anything settles. None means a
+    page was lost: Securo must then treat the run as partial, because a pending
+    row missing from half a feed looks exactly like a cancelled one.
+    """
+    found: dict[str, list[dict]] = {}
+    params: dict[str, str] = {}
+    for _ in range(PAGE_LIMIT):
+        page = client.request("GET", "/transactions/pending", params)
+        for raw in _items(page, "transactions"):
+            account_id = str(raw.get("_account") or "")
+            built = build_transaction(raw, status="pending")
+            if account_id and built is not None:
+                found.setdefault(account_id, []).append(built)
+        cursor = _optional_object(page.get("cursor"), "cursor").get("next")
+        if not cursor:
+            return found
+        params["cursor"] = cursor
+    return None
+
+
+# The same charge can sit in both feeds for a while as it settles. Two rows for
+# one purchase is worse than a day without it, so a pending row that matches a
+# settled one on the day, amount, direction and description is dropped. Keying
+# on the description as well keeps two identical purchases on one day apart.
+def _pending_only(settled: list[dict], pending: list[dict]) -> list[dict]:
+    if not settled:
+        return pending
+    seen = {
+        (row["date"], row["amount"], row["type"], (row.get("description") or "").lower())
+        for row in settled
+    }
+    return [
+        row
+        for row in pending
+        if (row["date"], row["amount"], row["type"], (row.get("description") or "").lower())
+        not in seen
+    ]
+
+
 class Plugin:
     def sync(self, params: dict, context) -> dict:
         """One sync: the accounts, each with its transactions.
@@ -358,12 +401,24 @@ class Plugin:
         today = datetime.now(timezone.utc).astimezone(LEDGER_TZ).date()
         since = _ledger_date(params.get("since")) or (today - timedelta(days=HISTORY_DAYS))
 
+        pending = _pending_transactions(client)
+
         accounts = []
         for raw in raw_accounts:
             built = build_account(raw)
             if built is None:
                 continue
-            built["transactions"] = _transactions(client, built["external_id"], since)
+            if pending is None:
+                # A half-read pending feed is no evidence of what is still
+                # pending, so the run is partial and Securo deletes nothing.
+                built["transactions"] = None
+            else:
+                settled = _transactions(client, built["external_id"], since)
+                built["transactions"] = (
+                    None
+                    if settled is None
+                    else settled + _pending_only(settled, pending.get(built["external_id"], []))
+                )
             accounts.append(built)
 
         return {

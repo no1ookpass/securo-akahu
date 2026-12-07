@@ -27,6 +27,12 @@ merge again, and other New Zealand users can install it.
 
 - Reads `GET /v1/accounts` and each account's transactions, paging on
   `cursor.next`.
+- Also reads `GET /v1/transactions/pending`, and sends those rows with
+  `status: "pending"`. Akahu holds a card authorisation there until it books,
+  so without this feed a charge taken today can be missing from Securo until
+  the next day. A pending row the settled feed also carries is dropped from the
+  payload, so a charge settling does not show twice. The plugin syncs hourly,
+  which is as often as Akahu lets a refresh run.
 - Asks Akahu for an on-demand refresh before reading. Akahu serves a cached copy
   and re-pulls from the bank on its own schedule, so without this a sync can read
   data a day older than the bank's. A refresh too soon for Akahu answers 429,
@@ -56,10 +62,13 @@ repository.
 
 ```bash
 python -m pytest -q
+SECRET_KEY=$(python -c 'print("k" * 40)') \
 SECURO_BACKEND=../securo/backend python -m pytest -q   # also checks the contract
 ```
 
-The mapping tests run anywhere. The two contract tests hand the payload to
+The mapping tests run anywhere. The three contract tests hand the payload to
 Securo's own `parse_payload`, which is what it does with a sync reply, so a
 field that drifts fails here instead of in a live sync — they need a Securo
-checkout because the contract lives in Securo, not here.
+checkout, because the contract lives in Securo and not here, plus a throwaway
+`SECRET_KEY` for Securo's settings. Without those they skip and the skip names
+the import error that caused it.

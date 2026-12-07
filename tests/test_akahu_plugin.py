@@ -9,11 +9,15 @@ Two kinds of test here:
   fails here instead of in a live sync.
 
 The contract tests need a Securo checkout, because the contract lives in Securo
-and not in this repository. Point `SECURO_BACKEND` at its `backend/` directory:
+and not in this repository. Point `SECURO_BACKEND` at its `backend/` directory.
+Importing Securo loads its settings, which want an instance secret; a throwaway
+`SECRET_KEY` satisfies that without a database:
 
+    SECRET_KEY=$(python -c 'print("k" * 40)') \
     SECURO_BACKEND=../securo/backend python -m pytest -q
 
-Without it those two tests skip and the rest still run.
+Without the checkout those three tests skip - naming the import error that made
+them skip, so a broken environment cannot look like a pass - and the rest run.
 """
 from __future__ import annotations
 
@@ -39,11 +43,16 @@ try:  # Securo is not a dependency of this plugin; only the contract tests need 
     from app.plugins.contract import parse_payload
     from app.plugins.manifest import parse_manifest
 
-    HAS_SECURO = True
-except Exception:  # noqa: BLE001 - any import failure means "no Securo here"
-    HAS_SECURO = False
+    SECURO_IMPORT_ERROR = None
+except Exception as exc:  # noqa: BLE001 - any import failure means "no Securo here"
+    parse_payload = None
+    SECURO_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
-needs_securo = pytest.mark.skipif(not HAS_SECURO, reason="no Securo checkout (set SECURO_BACKEND)")
+HAS_SECURO = SECURO_IMPORT_ERROR is None
+needs_securo = pytest.mark.skipif(
+    not HAS_SECURO,
+    reason=f"Securo's contract did not import (set SECURO_BACKEND and SECRET_KEY): {SECURO_IMPORT_ERROR}",
+)
 
 CHECKING = {
     "_id": "acc_checking",
@@ -208,6 +217,8 @@ class _FakeClient:
             return {"success": True}
         if path == "/accounts":
             return {"success": True, "items": [CHECKING, CARD, GONE]}
+        if path == "/transactions/pending" and path not in self.pages:
+            return {"success": True, "items": []}
         transactions = self.pages.get(path)
         if isinstance(transactions, Exception):
             raise transactions
@@ -267,3 +278,71 @@ def test_a_truncated_account_is_a_partial_feed(monkeypatch) -> None:
     # Every page reports another waiting, so the page cap is hit and the
     # account is reported as a partial feed rather than a complete one.
     assert reply["data"]["accounts"][0]["transactions"] is None
+
+
+PENDING = {
+    "_id": "trans_pending",
+    "_account": "acc_card",
+    "date": "2026-12-06T02:00:00.000Z",
+    "amount": -102.35,
+    "description": "Capital-Hill Business Auckland NZ",
+}
+
+
+@needs_securo
+def test_pending_rows_are_sent_and_parse_as_pending(monkeypatch) -> None:
+    pages = {
+        **PAGES,
+        "/transactions/pending": {"success": True, "items": [PENDING]},
+    }
+    reply, _ = _sync(monkeypatch, pages)
+    card = reply["data"]["accounts"][1]
+    statuses = {row["external_id"]: row["status"] for row in card["transactions"]}
+    assert statuses == {"trans_pending": "pending"}
+
+    payload = parse_payload(
+        reply["data"],
+        ["accounts", "transactions"],
+        hosts=[entry["host"] for entry in json.loads((ROOT / "securo-plugin.json").read_text())["network"]],
+    )
+    card_payload = next(a for a in payload.accounts if a.external_id == "acc_card")
+    (row,) = card_payload.transactions
+    assert row.status == "pending"
+    assert row.amount == Decimal("102.35")
+
+
+def test_a_pending_twin_of_a_settled_row_is_dropped(monkeypatch) -> None:
+    # The same charge sitting in both feeds as it settles must not become two
+    # rows: the settled one is the truth, the pending one would be a duplicate.
+    twin = {
+        "_id": "trans_pending_twin",
+        "_account": "acc_checking",
+        "date": DEBIT["date"],
+        "amount": DEBIT["amount"],
+        "description": DEBIT["description"],
+    }
+    pages = {
+        **PAGES,
+        "/transactions/pending": {"success": True, "items": [twin, PENDING]},
+    }
+    reply, _ = _sync(monkeypatch, pages)
+    checking = reply["data"]["accounts"][0]["transactions"]
+    assert "trans_pending_twin" not in {row["external_id"] for row in checking}
+    # The card's own pending row is untouched: nothing settled matches it.
+    card = reply["data"]["accounts"][1]["transactions"]
+    assert [row["external_id"] for row in card] == ["trans_pending"]
+
+
+def test_a_truncated_pending_feed_makes_the_run_partial(monkeypatch) -> None:
+    # Half a pending feed is no evidence of what is still pending: reporting it
+    # as complete would let Securo delete rows it simply did not see.
+    pages = {
+        **PAGES,
+        "/transactions/pending": {
+            "success": True,
+            "items": [PENDING],
+            "cursor": {"next": "more"},
+        },
+    }
+    reply, _ = _sync(monkeypatch, pages)
+    assert [a["transactions"] for a in reply["data"]["accounts"]] == [None, None]
