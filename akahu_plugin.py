@@ -23,6 +23,7 @@ gets only the standard library unless it ships a hashed lockfile.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.parse
@@ -211,9 +212,21 @@ def build_account(raw: dict) -> dict | None:
     return {key: value for key, value in built.items() if value is not None}
 
 
-def build_transaction(raw: dict, payee_source: str = "auto", *, status: str = "posted") -> dict | None:
-    """One Akahu transaction as a payload transaction, or None when unusable."""
-    txn_id = raw.get("_id")
+def build_transaction(
+    raw: dict,
+    payee_source: str = "auto",
+    *,
+    status: str = "posted",
+    external_id: str | None = None,
+) -> dict | None:
+    """One Akahu transaction as a payload transaction, or None when unusable.
+
+    `external_id` stands in for a row Akahu does not name itself, which is every
+    row in the pending feed: nothing booked yet, so there is no ledger entry to
+    key it by (see `_pending_key`). A settled row without an `_id` is still
+    unusable, because Securo could never match it to the same entry again.
+    """
+    txn_id = raw.get("_id") or external_id
     amount = _decimal(raw.get("amount"))
     txn_date = _ledger_date(raw.get("date"))
     if not txn_id or amount is None or txn_date is None:
@@ -351,12 +364,13 @@ def _pending_transactions(client: Client) -> dict[str, list[dict]] | None:
     row missing from half a feed looks exactly like a cancelled one.
     """
     found: dict[str, list[dict]] = {}
+    seen: dict[str, int] = {}
     params: dict[str, str] = {}
     for _ in range(PAGE_LIMIT):
         page = client.request("GET", "/transactions/pending", params)
         for raw in _items(page, "transactions"):
             account_id = str(raw.get("_account") or "")
-            built = build_transaction(raw, status="pending")
+            built = build_transaction(raw, status="pending", external_id=_pending_key(raw, seen))
             if account_id and built is not None:
                 found.setdefault(account_id, []).append(built)
         cursor = _optional_object(page.get("cursor"), "cursor").get("next")
@@ -364,6 +378,35 @@ def _pending_transactions(client: Client) -> dict[str, list[dict]] | None:
             return found
         params["cursor"] = cursor
     return None
+
+
+#: What a pending row's key starts with, so it can never be confused with an
+#: `_id` Akahu would itself give the entry once it books.
+PENDING_KEY_PREFIX = "pending:"
+
+
+def _pending_key(raw: dict, seen: dict[str, int]) -> str:
+    """A key for a pending row, which Akahu does not name.
+
+    Akahu's pending feed is what the bank has authorised and not yet booked, so
+    the rows carry no `_id`: there is no ledger entry to name. A key built from
+    what the row does say - account, date, amount, direction and description -
+    survives from one sync to the next, so the next sync updates the row it
+    already made instead of adding it again. A settled entry arrives under its
+    own `_id`, which Securo's pending/posted twin match then folds into this
+    row, so the two keys never both live.
+
+    Two identical charges on one day (two coffees, same card, same price) hash
+    the same, so the run counts occurrences and keeps them apart by their order
+    in the feed.
+    """
+    fingerprint = "|".join(
+        str(raw.get(field) or "")
+        for field in ("_account", "date", "amount", "type", "description")
+    )
+    digest = hashlib.sha1(fingerprint.encode("utf-8")).hexdigest()[:20]
+    seen[digest] = seen.get(digest, 0) + 1
+    return f"{PENDING_KEY_PREFIX}{digest}:{seen[digest]}"
 
 
 # The same charge can sit in both feeds for a while as it settles. Two rows for

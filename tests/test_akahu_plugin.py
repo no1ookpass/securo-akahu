@@ -280,12 +280,17 @@ def test_a_truncated_account_is_a_partial_feed(monkeypatch) -> None:
     assert reply["data"]["accounts"][0]["transactions"] is None
 
 
+# Akahu's pending feed names no `_id`: nothing is booked yet, so there is no
+# ledger entry to name. This fixture is copied from a real reply for that
+# reason - a fixture that invents an `_id` passes while every real row is
+# dropped as unusable.
 PENDING = {
-    "_id": "trans_pending",
     "_account": "acc_card",
     "date": "2026-12-06T02:00:00.000Z",
     "amount": -102.35,
     "description": "Capital-Hill Business Auckland NZ",
+    "type": "DEBIT",
+    "meta": {},
 }
 
 
@@ -297,8 +302,11 @@ def test_pending_rows_are_sent_and_parse_as_pending(monkeypatch) -> None:
     }
     reply, _ = _sync(monkeypatch, pages)
     card = reply["data"]["accounts"][1]
-    statuses = {row["external_id"]: row["status"] for row in card["transactions"]}
-    assert statuses == {"trans_pending": "pending"}
+    (sent,) = card["transactions"]
+    assert sent["status"] == "pending"
+    # Its own key, prefixed so it can never be read as an `_id` Akahu would give
+    # the same charge once it books.
+    assert sent["external_id"].startswith("pending:")
 
     payload = parse_payload(
         reply["data"],
@@ -311,15 +319,40 @@ def test_pending_rows_are_sent_and_parse_as_pending(monkeypatch) -> None:
     assert row.amount == Decimal("102.35")
 
 
+def test_a_pending_key_holds_still_from_one_sync_to_the_next(monkeypatch) -> None:
+    # The key is all Securo has to recognise the row it wrote last time, so a
+    # second sync of the same feed must not add a second row.
+    pages = {**PAGES, "/transactions/pending": {"success": True, "items": [PENDING]}}
+    first, _ = _sync(monkeypatch, pages)
+    second, _ = _sync(monkeypatch, pages)
+    assert (
+        first["data"]["accounts"][1]["transactions"][0]["external_id"]
+        == second["data"]["accounts"][1]["transactions"][0]["external_id"]
+    )
+
+
+def test_two_identical_pending_charges_stay_apart(monkeypatch) -> None:
+    # Two coffees, same card, same price, same day: Akahu names neither, so the
+    # run has to keep them from hashing to one key and losing a row.
+    pages = {
+        **PAGES,
+        "/transactions/pending": {"success": True, "items": [PENDING, dict(PENDING)]},
+    }
+    reply, _ = _sync(monkeypatch, pages)
+    keys = [row["external_id"] for row in reply["data"]["accounts"][1]["transactions"]]
+    assert len(keys) == 2
+    assert keys[0] != keys[1]
+
+
 def test_a_pending_twin_of_a_settled_row_is_dropped(monkeypatch) -> None:
     # The same charge sitting in both feeds as it settles must not become two
     # rows: the settled one is the truth, the pending one would be a duplicate.
     twin = {
-        "_id": "trans_pending_twin",
         "_account": "acc_checking",
         "date": DEBIT["date"],
         "amount": DEBIT["amount"],
         "description": DEBIT["description"],
+        "type": "DEBIT",
     }
     pages = {
         **PAGES,
@@ -327,10 +360,11 @@ def test_a_pending_twin_of_a_settled_row_is_dropped(monkeypatch) -> None:
     }
     reply, _ = _sync(monkeypatch, pages)
     checking = reply["data"]["accounts"][0]["transactions"]
-    assert "trans_pending_twin" not in {row["external_id"] for row in checking}
+    assert all(row["status"] == "posted" for row in checking)
+    assert len(checking) == 2
     # The card's own pending row is untouched: nothing settled matches it.
     card = reply["data"]["accounts"][1]["transactions"]
-    assert [row["external_id"] for row in card] == ["trans_pending"]
+    assert len(card) == 1 and card[0]["status"] == "pending"
 
 
 def test_a_truncated_pending_feed_makes_the_run_partial(monkeypatch) -> None:
