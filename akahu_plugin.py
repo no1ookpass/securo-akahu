@@ -428,19 +428,60 @@ def _pending_only(settled: list[dict], pending: list[dict]) -> list[dict]:
     ]
 
 
+#: The connection's optional `only_accounts` setting: which accounts to publish.
+#: Empty means every account the Personal App can see, which is what a single
+#: ledger wants and what a business one usually does not - the same tokens reach
+#: every account of every bank that person connected, a partner's included.
+ONLY_ACCOUNTS_FIELD = "only_accounts"
+
+
+def wanted_accounts(value: object) -> set[str] | None:
+    """The ids and names `only_accounts` lists, or None when it lists nothing.
+
+    One setting, comma or newline separated, matched against each Akahu
+    account's id (`acc_cmx...`) and its name, ignoring case and spaces around
+    it. A name is what a person knows; the id is what survives a rename, and an
+    account answers to either.
+    """
+    if not isinstance(value, str):
+        return None
+    wanted = {
+        entry.strip().casefold()
+        for line in value.splitlines()
+        for entry in line.split(",")
+        if entry.strip()
+    }
+    return wanted or None
+
+
+def account_is_wanted(raw: dict, wanted: set[str]) -> bool:
+    """Whether this raw Akahu account is one the connection asked for."""
+    account = _object(raw, "account")
+    for value in (account.get("_id"), account.get("name")):
+        text = str(value or "").strip().casefold()
+        if text and text in wanted:
+            return True
+    return False
+
+
 class Plugin:
     def sync(self, params: dict, context) -> dict:
         """One sync: the accounts, each with its transactions.
 
         `params["since"]` is the first day Securo wants again (None on the first
         sync) and `params["state"]` is what the last sync returned. Secrets are
-        sealed by Securo and arrive in `context.secrets`.
+        sealed by Securo and arrive in `context.secrets`; the connection's
+        non-secret settings, `only_accounts` among them, in `context.config`.
         """
         user_token, app_token = _tokens(context.secrets)
         client = Client(user_token, app_token)
         _try_refresh(client)
 
-        raw_accounts = _items(client.request("GET", "/accounts"), "accounts")
+        seen_accounts = _items(client.request("GET", "/accounts"), "accounts")
+        wanted = wanted_accounts(dict(getattr(context, "config", {}) or {}).get(ONLY_ACCOUNTS_FIELD))
+        raw_accounts = [
+            raw for raw in seen_accounts if wanted is None or account_is_wanted(raw, wanted)
+        ]
         today = datetime.now(timezone.utc).astimezone(LEDGER_TZ).date()
         since = _ledger_date(params.get("since")) or (today - timedelta(days=HISTORY_DAYS))
 
@@ -465,7 +506,14 @@ class Plugin:
             accounts.append(built)
 
         return {
-            "state": {"last_sync": today.isoformat()},
+            # The counts are here to read: a name in `only_accounts` that matches
+            # nothing publishes no account, and 0 in `accounts_published` says so
+            # instead of looking like an empty bank.
+            "state": {
+                "last_sync": today.isoformat(),
+                "accounts_published": len(accounts),
+                "accounts_left_out": len(seen_accounts) - len(raw_accounts),
+            },
             "data": {"contract": 1, "accounts": accounts},
         }
 

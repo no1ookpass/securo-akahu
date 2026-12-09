@@ -109,8 +109,12 @@ def test_manifest_is_accepted() -> None:
     [integration] = parsed.contributes.integrations
     assert integration.provides == ["accounts", "transactions"]
     assert integration.complete_feed is True
-    assert {field.key for field in integration.fields} == {"user_token", "app_token"}
-    assert all(field.secret for field in integration.fields)
+    assert {field.key for field in integration.fields} == {"user_token", "app_token", "only_accounts"}
+    # The two tokens are sealed; the account filter is not a secret, so it is
+    # shown again on the connection.
+    sealed = {field.key: field.secret for field in integration.fields}
+    assert sealed == {"user_token": True, "app_token": True, "only_accounts": False}
+    assert {field.key: field.required for field in integration.fields}["only_accounts"] is False
 
 
 def test_the_manifest_names_this_repository() -> None:
@@ -225,12 +229,19 @@ class _FakeClient:
         return transactions
 
 
-def _sync(monkeypatch, pages: dict, since=None) -> tuple[dict, _FakeClient]:
+def _sync(monkeypatch, pages: dict, since=None, config=None) -> tuple[dict, _FakeClient]:
     fake = _FakeClient(pages)
     monkeypatch.setattr(akahu, "Client", lambda user, app: fake)
     reply = akahu.plugin.sync(
         {"since": since, "state": {}},
-        type("Ctx", (), {"secrets": {"user_token": "user_token_a", "app_token": "app_token_b"}})(),
+        type(
+            "Ctx",
+            (),
+            {
+                "secrets": {"user_token": "user_token_a", "app_token": "app_token_b"},
+                "config": dict(config or {}),
+            },
+        )(),
     )
     return reply, fake
 

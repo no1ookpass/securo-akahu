@@ -20,7 +20,13 @@ merge again, and other New Zealand users can install it.
    **User Access Token** (`user_token_…`) and **App ID Token** (`app_token_…`).
 2. Install this plugin, and add an **Akahu** connection with both tokens. Either
    token field accepts a combined paste of both if that is easier.
-3. The first sync reads 365 days of history, because that is what a Personal
+3. **Only these accounts** is optional. Fill it in when the Personal App reaches
+   more accounts than this Securo workspace should hold — a second instance for
+   a business, say, fed by the same tokens as the household one. List account
+   names or `acc_…` ids, comma or newline separated; leave it empty to publish
+   every account. A name that matches nothing publishes nothing, and the sync's
+   state reports `accounts_published` so that is visible rather than silent.
+4. The first sync reads 365 days of history, because that is what a Personal
    App is granted. Later syncs read from 14 days before the last full sync.
 
 ## What it does

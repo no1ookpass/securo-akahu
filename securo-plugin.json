@@ -2,7 +2,7 @@
   "id": "no1ookpass/akahu",
   "name": "Akahu (New Zealand)",
   "description": "Connects your New Zealand banks through Akahu with a free Personal App: paste the User Access Token and App ID Token from my.akahu.nz/developers, and the accounts and transactions sync as a connected bank. Read-only.",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "repository": "https://github.com/no1ookpass/securo-akahu",
   "license": "AGPL-3.0-only",
   "min_securo_version": "0.24.0",
@@ -36,6 +36,12 @@
             "key": "app_token",
             "label": "App ID Token (app_token_…)",
             "secret": true
+          },
+          {
+            "key": "only_accounts",
+            "label": "Only these accounts (optional, comma separated)",
+            "secret": false,
+            "required": false
           }
         ],
         "sync_minutes": 60,
