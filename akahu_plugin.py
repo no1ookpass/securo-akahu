@@ -464,6 +464,36 @@ def account_is_wanted(raw: dict, wanted: set[str]) -> bool:
     return False
 
 
+def _published_before(state: object) -> set[str]:
+    """The account ids this connection published on an earlier run.
+
+    Older state has no `accounts` list, and reading that as "nothing was ever
+    published" is the safe way round: every account then reads its own history
+    once more, which is the same data it already has.
+    """
+    if not isinstance(state, dict):
+        return set()
+    ids = state.get("accounts")
+    if not isinstance(ids, list):
+        return set()
+    return {str(account_id) for account_id in ids if account_id}
+
+
+def _since_for(external_id: str, since: date, known: set[str], today: date) -> date:
+    """The first day to read for one account.
+
+    `since` is Securo's window: the connection's last full sync minus an
+    overlap, so a run picks up what settled since the last one. An account
+    added to a connection that has synced before would inherit that same small
+    window and land with a fortnight of history, which looks like a bank that
+    only just opened. An account this connection has not published yet reads
+    its own year instead - the same window a first sync gives a new connection.
+    """
+    if external_id in known:
+        return since
+    return min(since, today - timedelta(days=HISTORY_DAYS))
+
+
 class Plugin:
     def sync(self, params: dict, context) -> dict:
         """One sync: the accounts, each with its transactions.
@@ -484,6 +514,7 @@ class Plugin:
         ]
         today = datetime.now(timezone.utc).astimezone(LEDGER_TZ).date()
         since = _ledger_date(params.get("since")) or (today - timedelta(days=HISTORY_DAYS))
+        known = _published_before(params.get("state"))
 
         pending = _pending_transactions(client)
 
@@ -497,7 +528,9 @@ class Plugin:
                 # pending, so the run is partial and Securo deletes nothing.
                 built["transactions"] = None
             else:
-                settled = _transactions(client, built["external_id"], since)
+                settled = _transactions(
+                    client, built["external_id"], _since_for(built["external_id"], since, known, today)
+                )
                 built["transactions"] = (
                     None
                     if settled is None
@@ -513,6 +546,7 @@ class Plugin:
                 "last_sync": today.isoformat(),
                 "accounts_published": len(accounts),
                 "accounts_left_out": len(seen_accounts) - len(raw_accounts),
+                "accounts": [account["external_id"] for account in accounts],
             },
             "data": {"contract": 1, "accounts": accounts},
         }

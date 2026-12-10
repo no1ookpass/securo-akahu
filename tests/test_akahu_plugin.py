@@ -214,9 +214,12 @@ class _FakeClient:
     def __init__(self, pages: dict) -> None:
         self.pages = pages
         self.calls: list[tuple[str, str]] = []
+        # (path, params) per call, for the tests that care what was asked for.
+        self.queries: list[tuple[str, dict]] = []
 
     def request(self, method: str, path: str, params=None) -> dict:
         self.calls.append((method, path))
+        self.queries.append((path, dict(params or {})))
         if path == "/refresh":
             return {"success": True}
         if path == "/accounts":
@@ -229,11 +232,11 @@ class _FakeClient:
         return transactions
 
 
-def _sync(monkeypatch, pages: dict, since=None, config=None) -> tuple[dict, _FakeClient]:
+def _sync(monkeypatch, pages: dict, since=None, config=None, state=None) -> tuple[dict, _FakeClient]:
     fake = _FakeClient(pages)
     monkeypatch.setattr(akahu, "Client", lambda user, app: fake)
     reply = akahu.plugin.sync(
-        {"since": since, "state": {}},
+        {"since": since, "state": dict(state or {})},
         type(
             "Ctx",
             (),

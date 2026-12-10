@@ -48,6 +48,7 @@ def test_a_name_publishes_that_account_alone(monkeypatch) -> None:
         "last_sync": reply["state"]["last_sync"],
         "accounts_published": 1,
         "accounts_left_out": 1,
+        "accounts": ["acc_checking"],
     }
     # The one published account still carries its own transactions.
     checking = reply["data"]["accounts"][0]
